@@ -41,6 +41,8 @@ Each patch's note says what it does in full. In short:
 - `0009-check-an-element-before-acting-on-it-by-number.patch`: with `COMPUTER_USE_ELEMENT_BASELINE=1`, an action on an
   element by number is not sent when its role or name changed since the host's model last saw it. Off otherwise; the
   bridge turns it on where the driver has it and marks the calls whose reads count.
+- `0020-say-why-the-keyboard-cannot-type-a-text-on-linux.patch`: on Linux, text that cannot be typed with the keyboard
+  layout is refused with that reason and a pointer to `paste(text)`, not with "No confirmed route".
 
 ## Adding a patch
 
