@@ -103,7 +103,7 @@ from . import voice_decide as vd
 from .voice_numbers import (Conflict, corrects_number, find_quote_conflict, find_request_conflict, heard_once, in_digits, is_yes,
                             needs_checking, read_back)
 from .voice_overlap import PLAYER_MAX_S, Overlap, faint_audio, possible_ack
-from .voice_refusal import REFUSALS, in_chinese
+from .voice_refusal import REFUSALS, closed_because, in_chinese, why
 
 log = logging.getLogger(__name__)
 
@@ -1948,8 +1948,9 @@ class LiveVoice:
                         await self._quietly_close(backend)
                     raise
                 except Exception as error:  # noqa: BLE001 - a failed connection is said, never raised
-                    log.warning("Cloud voice could not connect: %s", type(error).__name__)
-                    self._mark("live_connect_failed", error=type(error).__name__, language_hint=hinted)
+                    kind = closed_because(error)
+                    log.warning("Cloud voice could not connect: %s", kind)
+                    self._mark("live_connect_failed", error=kind, language_hint=hinted)
                     if backend is not None:
                         await self._quietly_close(backend)
                     if not self.on or self._on_epoch != epoch:
@@ -1960,8 +1961,12 @@ class LiveVoice:
                         # is not about the language, which stays for the next connection.
                         refused = True
                         continue
-                    self._emit(Event("live_voice", {"voice_provider": self.provider, "on": self.on, "connected": False, "spent_usd": round(self.spent_usd, 4),
-                                                    "reason": "Could not reach the cloud voice model"}))
+                    if kind in REFUSALS:
+                        self._say_closed(why(self.provider, kind))
+                        return
+                    reason = self._in_their_words(self._turn, why(self.provider, kind)) or "Could not reach the cloud voice model"
+                    self._emit(Event("live_voice", {"voice_provider": self.provider, "on": self.on, "connected": False,
+                                                    "spent_usd": round(self.spent_usd, 4), "reason": reason}))
                     return
             if refused:
                 # It connects without the hint, so the hint was why: the user is told that cloud voice works, guessing

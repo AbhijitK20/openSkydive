@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 from .live_port import REPLACED, HeldCalls, LiveEvent, OnEvent, SetupRefused
 from .live_qwen import (AUDIO_SENT_BYTES_PER_S, NOT_SENT_LOW_BYTES, PROGRESS_NOTE, QUESTION_NOTE, WAITS_FOR_WORDS,
                         WRITE_LIMIT, TaskRules)
-from .voice_refusal import TOO_MANY, why
+from .voice_refusal import BAD_KEY, TOO_MANY, Refused, not_connected, why
 
 if TYPE_CHECKING:
     from websockets.asyncio.client import ClientConnection
@@ -150,7 +150,7 @@ async def _dial(env: Mapping[str, str], url: str, model: str) -> ClientConnectio
         ws = await websockets.connect(url, additional_headers={"x-goog-api-key": key},
                                       max_size=None, open_timeout=15, write_limit=WRITE_LIMIT)
     except Exception as error:  # noqa: BLE001 - the message may carry the request: only its kind goes on
-        raise ConnectionError(type(error).__name__) from None
+        raise not_connected("gemini", error) from None
     _keep_unsent_here(ws)
     return ws
 
@@ -165,6 +165,10 @@ async def connect(env: Mapping[str, str], url: str, model: str, setup: Callable[
     except BaseException as error:
         await ws.close()
         closed = getattr(error, "rcvd", None)  # websockets' ConnectionClosed: how the server closed it
+        if closed is not None and closed.code == INVALID_SETUP and closed.reason.startswith("API key not valid"):
+            raise Refused(BAD_KEY) from None  # no setting it refuses: trying without the language changes nothing
+        if isinstance(error, TimeoutError):
+            raise not_connected("gemini", error) from None
         if closed is not None:
             raise (SetupRefused if closed.code == INVALID_SETUP else ConnectionError)(type(error).__name__) from None
         raise

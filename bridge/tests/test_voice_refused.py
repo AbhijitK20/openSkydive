@@ -372,3 +372,94 @@ async def test_a_refused_which_one_leaves_the_reason_on_the_bar(provider, task, 
     assert [e.fields["text"] for e in app.of("voice_alert")] == [app.of("live_voice")[-1].fields["reason"]]
     assert "限制了请求次数" in app.of("voice_alert")[-1].fields["text"]
     await app.session.close()
+
+
+class Rejection:
+    """The provider's end of the socket while a connection is set up: it answers the setup with ``sent`` alone."""
+
+    def __init__(self, sent):
+        self.sent = sent
+
+    async def send(self, raw):
+        pass
+
+    async def recv(self):
+        if isinstance(self.sent, Exception):
+            raise self.sent
+        return json.dumps(self.sent)
+
+    async def close(self):
+        pass
+
+
+class Turned(Exception):
+    """websockets' InvalidStatus: the server answered the request to connect with an HTTP error."""
+
+    def __init__(self, status, body=None):
+        super().__init__(f"server rejected {KEY} of {ACCOUNT}")
+        self.response = type("Response", (), {"status_code": status, "body": body and json.dumps(body).encode()})()
+
+
+class Closed(Exception):
+    """websockets' ConnectionClosed: the server ended the socket with a code and a reason."""
+
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.rcvd = type("Close", (), {"code": code, "reason": reason})()
+
+
+SAID = f"Access denied, please make sure your account {ACCOUNT} is in good standing. {KEY}"
+REJECTED = [  # what the server sends (or how connecting fails), the kind, a piece of what the person reads
+    ("qwen", {"code": "Arrearage", "message": SAID}, "no_credit", "unpaid balance"),  # as in issue 382: it has no ``type``
+    ("qwen", {"type": "error", "error": {"code": "Arrearage", "message": SAID}}, "no_credit", "unpaid balance"),
+    ("qwen", {"code": "InvalidApiKey", "message": SAID}, "bad_key", "key was refused"),
+    ("qwen", {"type": "error", "error": {"code": "invalid_api_key", "message": SAID}}, "bad_key", "key was refused"),
+    ("qwen", {"code": "Workspace.AccessDenied", "message": SAID}, "no_access", "workspace"),
+    ("qwen", Turned(401), "bad_key", "key was refused"),
+    ("qwen", Turned(403, {"code": "Arrearage", "message": SAID}), "no_credit", "unpaid balance"),
+    ("qwen", Turned(403), "no_access", "workspace"),
+    ("qwen", TimeoutError(SAID), "timeout", "did not answer in time"),
+    ("openai", {"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_api_key", "message": SAID}},
+     "bad_key", "key was refused"),
+    ("openai", Turned(401), "bad_key", "key was refused"),
+    ("openai", Turned(429), "too_many_requests", "limiting your requests"),
+    ("openai", TimeoutError(SAID), "timeout", "did not answer in time"),
+    ("gemini", Closed(1007, f"API key not valid. Please pass a valid API key. {KEY} {ACCOUNT}"), "bad_key", "key was refused"),
+    ("gemini", Turned(403), "no_access", "access"),
+    ("gemini", TimeoutError(SAID), "timeout", "did not answer in time"),
+]
+
+
+@pytest.mark.parametrize(("provider", "sent", "kind", "says"), REJECTED)
+async def test_a_connection_that_is_refused_says_why_and_never_what_the_server_wrote(provider, sent, kind, says, monkeypatch, caplog):
+    import websockets
+
+    async def connect(*_, **__):
+        if isinstance(sent, Turned):  # an HTTP answer comes before the socket is open
+            raise sent
+        socket = Rejection(sent)
+        socket.transport = type("Transport", (), {"get_extra_info": lambda *_: None})()
+        return socket
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    backend = {"gemini": lambda: GeminiLive({"GEMINI_API_KEY": KEY}), "openai": MADE["openai"],
+               "qwen": lambda: QwenLive({"DASHSCOPE_API_KEY": KEY, "DASHSCOPE_REGION": "cn-beijing",
+                                         "DASHSCOPE_WORKSPACE_ID": "ws-1"})}[provider]()
+    app = App(backend=lambda: backend)
+    app.live.providers = {provider: app.live._factory}
+    with caplog.at_level(logging.DEBUG):
+        await app.voice_on(voice_provider=provider)
+        await app.live._connect()
+    assert says in app.of("live_voice")[-1].fields["reason"]
+    assert ("live_connect_failed", kind) in [(event, fields.get("error")) for event, fields in app.marks]
+    assert kind in caplog.text
+    alerts = [e.fields["text"] for e in app.of("voice_alert")]
+    assert len(alerts) == (kind != "timeout")  # a slow network is tried again, and only shown in the panel
+    seen = caplog.text + json.dumps([e.fields for e in app.events]) + repr(app.marks)
+    assert KEY not in seen and ACCOUNT not in seen and "ws-1" not in seen
+    await app.session.close()
+
+
+async def test_a_refusal_with_no_type_after_the_setup_ends_the_connection_for_its_reason():
+    with pytest.raises(voice_refusal.Refused, match="^no_credit$"):
+        await MADE["qwen"]().receive({"code": "Arrearage", "message": SAID})
